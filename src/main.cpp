@@ -1,46 +1,82 @@
-#include <stdio.h>
-#include <GLFW/glfw3.h>
+#define SDL_MAIN_USE_CALLBACKS 1
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 
-int main(int argc, const char** argv){
-  GLFWwindow* window;
+static SDL_Window *window = nullptr;
+static SDL_Renderer *renderer = nullptr;
+static SDL_Texture *texture = nullptr;
+static int texture_width = 0;
+static int texture_height = 0;
 
-  if(!glfwInit()) {
-    printf("couldn't init glfw\n");
-    return -1;
-  }
-  
-  window = glfwCreateWindow(640, 480, "test", NULL, NULL);
-  if (!window){
-    printf("couldn't open window");
-    return -1;
-  }
+#define WINDOW_WIDTH 640
+#define WINDOW_HEIGHT 480
 
-  unsigned char* data = new unsigned char[100 * 100 * 3];
-  for(int y = 0; y < 100; y++){
-    for (int x = 0; x < 100; x++){
-      data[y * 100 * 3 + x * 3	   ] = 0xff;
-      data[y * 100 * 3 + x * 3 + 1 ] = 0x00;
-      data[y * 100 * 3 + x * 3 + 2 ] = 0x00;
-    }
+SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
+  SDL_Surface *surface = nullptr;
+  char *png_path = nullptr;
+
+  SDL_SetAppMetadata("mpvpaper-rebuild", "0.1", "com.example.mpvpaper-rebuild");
+
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
+    SDL_Log("Couldn't initialize SDL : %s", SDL_GetError());
+    return SDL_APP_FAILURE;
   }
 
-  for(int y = 25; y < 75; y++){
-    for (int x = 25; x < 75; x++){
-      data[y * 100 * 3 + x * 3	   ] = 0x00;
-      data[y * 100 * 3 + x * 3 + 1 ] = 0x00;
-      data[y * 100 * 3 + x * 3 + 2 ] = 0xff;
-    }
+  if (!SDL_CreateWindowAndRenderer("mpvpaper-rebuild", WINDOW_WIDTH,
+                                   WINDOW_HEIGHT, SDL_WINDOW_RESIZABLE, &window,
+                                   &renderer)) {
+    SDL_Log("Couldn't create window/renderer: %s", SDL_GetError());
+    return SDL_APP_FAILURE;
+  }
+  SDL_asprintf(&png_path, "/home/shadow/Pictures/Screenshot 2026-02-28 at "
+                          "23-01-10 All Posts • Instagram.png");
+  surface = SDL_LoadPNG(png_path);
+  if (!surface) {
+    SDL_Log("Couldn't load png: %s", SDL_GetError());
+    return SDL_APP_FAILURE;
   }
 
-  glfwMakeContextCurrent(window);
-  while (!glfwWindowShouldClose(window)){
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glDrawPixels(100, 100, GL_RGB, GL_UNSIGNED_BYTE, data);
+  SDL_free(png_path);
 
-    glfwSwapBuffers(window);
-    glfwWaitEvents();
+  texture_width = surface->w;
+  texture_height = surface->h;
+
+  texture = SDL_CreateTextureFromSurface(renderer, surface);
+  SDL_DestroySurface(surface);
+
+  if (!texture) {
+    SDL_Log("Couldn't create static texture: %s", SDL_GetError());
+    return SDL_APP_FAILURE;
   }
 
-  return 0;
+  SDL_SetRenderLogicalPresentation(renderer, texture_width, texture_height,
+                                   SDL_LOGICAL_PRESENTATION_LETTERBOX);
+
+  return SDL_APP_CONTINUE;
 }
 
+SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
+  if (event->type == SDL_EVENT_QUIT) {
+    return SDL_APP_SUCCESS;
+  }
+  return SDL_APP_CONTINUE;
+}
+
+SDL_AppResult SDL_AppIterate(void *appstate) {
+  SDL_FRect dst_rect;
+  SDL_SetRenderDrawColor(renderer, 33, 33, 33, SDL_ALPHA_OPAQUE);
+  SDL_RenderClear(renderer);
+
+  dst_rect.x = 0.0f;
+  dst_rect.y = 0.0f;
+  dst_rect.w = (float)texture_width;
+  dst_rect.h = (float)texture_height;
+  SDL_RenderTexture(renderer, texture, NULL, &dst_rect);
+
+  SDL_RenderPresent(renderer);
+  return SDL_APP_CONTINUE;
+}
+
+void SDL_AppQuit(void *appstate, SDL_AppResult result) {
+  SDL_DestroyTexture(texture);
+}
