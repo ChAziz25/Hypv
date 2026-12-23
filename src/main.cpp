@@ -1,168 +1,243 @@
-#define SDL_MAIN_USE_CALLBACKS 1
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_main.h>
-#include <glad/glad.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
 
-static SDL_Window *window = nullptr;
-static SDL_GLContext glc = nullptr;
-static int texture_width = 0;
-static int texture_height = 0;
-static GLuint tex = 0;
-static GLuint program = 0, vao = 0;
-static GLint u_scale = -1;
+#include <wayland-client-core.h>
+#include <wayland-client-protocol.h>
+#include <wayland-client.h>
 
-#define WINDOW_WIDTH 640
-#define WINDOW_HEIGHT 480
+#define namespace layer_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
 
-static const char *vs_src = R"(#version 430 core
-uniform vec2 uScale;
-out vec2 vUV;
-void main() {
-  vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-  vUV = vec2(p.x, 1.0 -p.y);
-  gl_Position = vec4((p * 2.0 - 1.0) * uScale, 0.0, 1.0);
-})";
+struct shm_buffer {
+  struct wl_buffer *buffer = nullptr;
+  void *data = nullptr;
+  size_t size = 0;
+};
 
-static const char *fs_src = R"(#version 430 core
-uniform sampler2D uTex;
-in vec2 vUV;
-out vec4 color;
-void main() { color = texture(uTex, vUV); })";
+struct our_state {
+  struct wl_display *display = nullptr;
+  struct wl_registry *registry = nullptr;
+  struct wl_compositor *compositor = nullptr;
+  struct wl_shm *shm = nullptr;
+  struct wl_output *output = nullptr;
+  struct zwlr_layer_shell_v1 *layer_shell = nullptr;
 
-static GLuint compile(GLenum type, const char *src) {
-  GLuint s = glCreateShader(type);
-  glShaderSource(s, 1, &src, nullptr);
-  glCompileShader(s);
-  GLint ok = 0;
-  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-  if (!ok) {
-    char log[1024];
-    glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-    SDL_Log("Shader error: %s", log);
+  struct wl_surface *surface = nullptr;
+  struct zwlr_layer_surface_v1 *layer_surface = nullptr;
+
+  std::vector<struct shm_buffer *> buffers;
+  struct shm_buffer *current = nullptr;
+
+  int width = 0;
+  int height = 0;
+  bool running = true;
+};
+
+static void registry_handle_global(void *data, struct wl_registry *registry,
+                                   uint32_t name, const char *interface,
+                                   uint32_t version) {
+  struct our_state *state = static_cast<struct our_state *>(data);
+
+  if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+    uint32_t v = version < 4 ? version : 4;
+    state->compositor = static_cast<struct wl_compositor *>(
+        wl_registry_bind(registry, name, &wl_compositor_interface, v));
+  } else if (std::strcmp(interface, wl_shm_interface.name) == 0) {
+    state->shm = static_cast<struct wl_shm *>(
+        wl_registry_bind(registry, name, &wl_shm_interface, 1));
+  } else if (std::strcmp(interface, wl_output_interface.name) == 0) {
+    if (!state->output) {
+      state->output = static_cast<struct wl_output *>(
+          wl_registry_bind(registry, name, &wl_output_interface, 1));
+    }
+  } else if (std::strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+    uint32_t v = version < 4 ? version : 4;
+    state->layer_shell = static_cast<struct zwlr_layer_shell_v1 *>(
+        wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, v));
   }
-  return s;
 }
 
-SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
-  SDL_Surface *loaded = nullptr;
-  SDL_Surface *surface = nullptr;
-
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-
-  SDL_SetAppMetadata("mpvpaper-rebuild", "0.1", "com.example.mpvpaper-rebuild");
-
-  if (!SDL_Init(SDL_INIT_VIDEO)) {
-    SDL_Log("Couldn't initialize SDL : %s", SDL_GetError());
-    return SDL_APP_FAILURE;
-  }
-
-  window = SDL_CreateWindow("mpvpaper-rebuild", WINDOW_WIDTH, WINDOW_HEIGHT,
-                            SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
-  if (!window) {
-    SDL_Log("Couldn't create window: %s", SDL_GetError());
-    return SDL_APP_FAILURE;
-  }
-
-  glc = SDL_GL_CreateContext(window);
-  if (!glc) {
-    SDL_Log("GL context failed: %s", SDL_GetError());
-    return SDL_APP_FAILURE;
-  }
-
-  if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
-    SDL_Log("glad failed");
-    return SDL_APP_FAILURE;
-  }
-
-  SDL_GL_SetSwapInterval(1);
-  loaded = SDL_LoadPNG("/home/shadow/Pictures/Screenshot 2026-02-28 at "
-                       "23-01-10 All Posts • Instagram.png");
-  if (!loaded) {
-    SDL_Log("Couldn't load png: %s", SDL_GetError());
-    return SDL_APP_FAILURE;
-  }
-
-  surface = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
-  if (!surface) {
-    SDL_Log("Couldn't convert surface: %s", SDL_GetError());
-    return SDL_APP_FAILURE;
-  }
-  SDL_DestroySurface(loaded);
-
-  texture_width = surface->w;
-  texture_height = surface->h;
-
-  glGenTextures(1, &tex);
-  glBindTexture(GL_TEXTURE_2D, tex);
-
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-  glPixelStorei(GL_UNPACK_ROW_LENGTH, surface->pitch / 4);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texture_width, texture_height, 0,
-               GL_RGBA, GL_UNSIGNED_BYTE, surface->pixels);
-  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-
-  SDL_DestroySurface(surface);
-  SDL_Log("texture %d: %dx%d, glError=%u", tex, texture_width, texture_height,
-          glGetError());
-
-  GLuint vs = compile(GL_VERTEX_SHADER, vs_src);
-  GLuint fs = compile(GL_FRAGMENT_SHADER, fs_src);
-  program = glCreateProgram();
-  glAttachShader(program, vs);
-  glAttachShader(program, fs);
-  glLinkProgram(program);
-  glDeleteShader(vs);
-  glDeleteShader(fs);
-
-  u_scale = glGetUniformLocation(program, "uScale");
-  glGenVertexArrays(1, &vao);
-
-  return SDL_APP_CONTINUE;
+static void registry_handle_global_remove(void *data,
+                                          struct wl_registry *registry,
+                                          uint32_t name) {
+  (void)data;
+  (void)registry;
+  (void)name;
 }
 
-SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
-  if (event->type == SDL_EVENT_QUIT) {
-    return SDL_APP_SUCCESS;
+static const struct wl_registry_listener registry_listener = {
+    registry_handle_global, registry_handle_global_remove};
+
+static struct shm_buffer *create_shm_buffer(struct our_state *state, int width,
+                                            int height) {
+  int stride = width * 4;
+  size_t size = static_cast<size_t>(stride) * static_cast<size_t>(height);
+
+  int fd = memfd_create("mpvpaper-shm", MFD_CLOEXEC);
+  if (fd < 0) {
+    perror("memfd_create");
+    return nullptr;
   }
-  return SDL_APP_CONTINUE;
+
+  if (ftruncate(fd, static_cast<off_t>(size)) < 0) {
+    perror("ftruncate");
+    close(fd);
+    return nullptr;
+  }
+
+  void *data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED) {
+    perror("mmap");
+    close(fd);
+    return nullptr;
+  }
+
+  struct wl_shm_pool *pool =
+      wl_shm_create_pool(state->shm, fd, static_cast<int32_t>(size));
+  struct wl_buffer *buffer = wl_shm_pool_create_buffer(
+      pool, 0, width, height, stride, WL_SHM_FORMAT_XRGB8888);
+  wl_shm_pool_destroy(pool);
+  close(fd);
+
+  if (!buffer) {
+    munmap(data, size);
+    return nullptr;
+  }
+
+  struct shm_buffer *buf = new shm_buffer();
+  buf->buffer = buffer;
+  buf->data = data;
+  buf->size = size;
+  state->buffers.push_back(buf);
+  return buf;
 }
 
-SDL_AppResult SDL_AppIterate(void *appstate) {
-  int w, h;
-  SDL_GetWindowSizeInPixels(window, &w, &h);
-  glViewport(0, 0, w, h);
+static void layer_surface_handle_configure(
+    void *data, struct zwlr_layer_surface_v1 *layer_surface, uint32_t serial,
+    uint32_t width, uint32_t height) {
+  struct our_state *state = static_cast<struct our_state *>(data);
+  zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
+  if (width == 0 || height == 0) {
+    return;
+  }
 
-  glClearColor(0.13f, 0.13f, 0.13f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
+  if (!state->current || state->width != static_cast<int>(width) ||
+      state->height != static_cast<int>(height)) {
+    state->width = static_cast<int>(width);
+    state->height = static_cast<int>(height);
+    state->current = create_shm_buffer(state, width, height);
+    if (!state->current) {
+      state->running = false;
+      return;
+    }
+  }
 
-  float win_aspect = (float)w / h;
-  float img_aspect = (float)texture_width / texture_height;
-  float sx = 1.0f, sy = 1.0f;
-  if (win_aspect > img_aspect)
-    sx = img_aspect / win_aspect;
-  else
-    sy = win_aspect / img_aspect;
+  uint32_t *pixels = static_cast<uint32_t *>(state->current->data);
+  for (int i = 0; i < state->width * state->height; i++) {
+    pixels[i] = 0x00131313;
+  }
 
-  glUseProgram(program);
-  glUniform2f(u_scale, sx, sy);
-  glBindTexture(GL_TEXTURE_2D, tex);
-  glBindVertexArray(vao);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-  SDL_GL_SwapWindow(window);
-  return SDL_APP_CONTINUE;
+  wl_surface_attach(state->surface, state->current->buffer, 0, 0);
+  wl_surface_damage_buffer(state->surface, 0, 0, state->width, state->height);
+  wl_surface_commit(state->surface);
 }
 
-void SDL_AppQuit(void *appstate, SDL_AppResult result) {
-  if (glc)
-    SDL_GL_DestroyContext(glc);
-  glDeleteTextures(1, &tex);
-  glDeleteVertexArrays(1, &vao);
-  glDeleteProgram(program);
+static void
+layer_surface_handle_closed(void *data,
+                            struct zwlr_layer_surface_v1 *layer_surface) {
+  (void)layer_surface;
+  struct our_state *state = static_cast<struct our_state *>(data);
+  state->running = false;
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
+    layer_surface_handle_configure,
+    layer_surface_handle_closed,
+};
+
+static void cleanup(struct our_state *state) {
+  if (state->layer_surface) {
+    zwlr_layer_surface_v1_destroy(state->layer_surface);
+  }
+  if (state->surface) {
+    wl_surface_destroy(state->surface);
+  }
+
+  for (struct shm_buffer *buf : state->buffers) {
+    wl_buffer_destroy(buf->buffer);
+    munmap(buf->data, buf->size);
+    delete buf;
+  }
+  state->buffers.clear();
+
+  if (state->output) {
+    wl_output_destroy(state->output);
+  }
+  if (state->layer_shell) {
+    zwlr_layer_shell_v1_destroy(state->layer_shell);
+  }
+  if (state->shm) {
+    wl_shm_destroy(state->shm);
+  }
+  if (state->compositor) {
+    wl_compositor_destroy(state->compositor);
+  }
+  if (state->registry) {
+    wl_registry_destroy(state->registry);
+  }
+  if (state->display) {
+    wl_display_disconnect(state->display);
+  }
+}
+
+int main(int argc, char *argv[]) {
+  struct our_state state;
+
+  state.display = wl_display_connect(nullptr);
+  if (!state.display) {
+    std::cerr << "Could not connect to Wayland display\n";
+    return 1;
+  }
+
+  state.registry = wl_display_get_registry(state.display);
+  wl_registry_add_listener(state.registry, &registry_listener, &state);
+  wl_display_roundtrip(state.display);
+
+  if (!state.compositor || !state.shm || !state.layer_shell || !state.output) {
+    std::cerr << "Missing required Wayland globals "
+                 "(compositor/shm/output/wlr-layer-shell)\n";
+    cleanup(&state);
+    return 1;
+  }
+
+  state.surface = wl_compositor_create_surface(state.compositor);
+  state.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+      state.layer_shell, state.surface, state.output,
+      ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "mpvpaper-rebuild");
+
+  zwlr_layer_surface_v1_add_listener(state.layer_surface,
+                                     &layer_surface_listener, &state);
+  zwlr_layer_surface_v1_set_anchor(state.layer_surface,
+                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+  zwlr_layer_surface_v1_set_size(state.layer_surface, 0, 0);
+  zwlr_layer_surface_v1_set_exclusive_zone(state.layer_surface, -1);
+  zwlr_layer_surface_v1_set_keyboard_interactivity(
+      state.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+
+  wl_surface_commit(state.surface);
+  while (state.running && wl_display_dispatch(state.display) != -1) {
+  }
+
+  cleanup(&state);
+  return 0;
 }
