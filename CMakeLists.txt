@@ -55,6 +55,9 @@ add_custom_command(
 
 add_executable(mpvpaper-rebuild
   src/main.cpp
+  src/image.cpp
+  src/render.cpp
+  src/wayland.cpp
   external/glad/src/glad.c
   ${WLR_LAYER_SHELL_HEADER}
   ${WLR_LAYER_SHELL_CODE}
