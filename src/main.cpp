@@ -8,12 +8,8 @@ int main() {
     return 1;
   }
 
-  const char *image_path =
-      "/home/shadow/Pictures/Wallpaper/wallhaven-jer65q.png";
-  if (!load_image(image_path, &state.image)) {
-    wayland_cleanup(&state);
-    return 1;
-  }
+  state.video_path =
+      "/home/shadow/Pictures/Wallpaper/eyes-of-revenge-moewalls-com.mp4";
 
   wayland_create_surface(&state);
   wayland_run(&state);

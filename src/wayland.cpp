@@ -1,9 +1,11 @@
 #include "wayland.hpp"
 #include "render.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -95,6 +97,76 @@ static struct shm_buffer *create_shm_buffer(struct our_state *state, int width,
   return buf;
 }
 
+static bool init_egl(struct our_state *state) {
+  state->egl_display =
+      eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, state->display, nullptr);
+  if (state->egl_display == EGL_NO_DISPLAY) {
+    std::cerr << "eglGetPlatformDisplay failed\n";
+    return false;
+  }
+  if (!eglInitialize(state->egl_display, nullptr, nullptr)) {
+    std::cerr << "eglInitialize failed\n";
+    state->egl_display = EGL_NO_DISPLAY;
+    return false;
+  }
+  if (!eglBindAPI(EGL_OPENGL_API)) {
+    std::cerr << "eglBindAPI failed\n";
+    return false;
+  }
+
+  const EGLint config_attribs[] = {
+      EGL_SURFACE_TYPE,
+      EGL_WINDOW_BIT,
+      EGL_RENDERABLE_TYPE,
+      EGL_OPENGL_BIT,
+      EGL_RED_SIZE,
+      8,
+      EGL_GREEN_SIZE,
+      8,
+      EGL_BLUE_SIZE,
+      8,
+      EGL_NONE,
+  };
+  EGLint num_configs = 0;
+  if (!eglChooseConfig(state->egl_display, config_attribs, &state->egl_config,
+                       1, &num_configs) ||
+      num_configs < 1) {
+    std::cerr << "eglChooseConfig failed\n";
+    return false;
+  }
+
+  const EGLint context_attribs[] = {
+      EGL_CONTEXT_MAJOR_VERSION,
+      4,
+      EGL_CONTEXT_MINOR_VERSION,
+      3,
+      EGL_CONTEXT_OPENGL_PROFILE_MASK,
+      EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+      EGL_NONE,
+  };
+  state->egl_context = eglCreateContext(state->egl_display, state->egl_config,
+                                        EGL_NO_CONTEXT, context_attribs);
+  if (state->egl_context == EGL_NO_CONTEXT) {
+    std::cerr << "eglCreateContext failed\n";
+    return false;
+  }
+  return true;
+}
+
+static void draw_image_frame(struct our_state *state) {
+  render_draw(state->width, state->height, state->image);
+  eglSwapBuffers(state->egl_display, state->egl_surface);
+}
+
+static void draw_video_frame(struct our_state *state) {
+  if (!state->mpv.render_ctx || state->egl_surface == EGL_NO_SURFACE) {
+    return;
+  }
+  mpv_draw(state, state->width, state->height);
+  eglSwapBuffers(state->egl_display, state->egl_surface);
+  mpv_report_swap(&state->mpv);
+}
+
 static void layer_surface_handle_configure(
     void *data, struct zwlr_layer_surface_v1 *layer_surface, uint32_t serial,
     uint32_t width, uint32_t height) {
@@ -104,27 +176,55 @@ static void layer_surface_handle_configure(
     return;
   }
 
-  if (!state->current || state->width != static_cast<int>(width) ||
-      state->height != static_cast<int>(height)) {
-    state->width = static_cast<int>(width);
-    state->height = static_cast<int>(height);
-    state->current = create_shm_buffer(state, width, height);
-    if (!state->current) {
+  int w = static_cast<int>(width);
+  int h = static_cast<int>(height);
+
+  if (!state->egl_window) {
+    state->egl_window = wl_egl_window_create(state->surface, w, h);
+    if (!state->egl_window) {
       state->running = false;
       return;
     }
+    state->egl_surface = eglCreateWindowSurface(
+        state->egl_display, state->egl_config,
+        reinterpret_cast<EGLNativeWindowType>(state->egl_window), nullptr);
+    if (state->egl_surface == EGL_NO_SURFACE) {
+      std::cerr << "eglCreateWindowSurface failed\n";
+      state->running = false;
+      return;
+    }
+    if (!eglMakeCurrent(state->egl_display, state->egl_surface,
+                        state->egl_surface, state->egl_context)) {
+      std::cerr << "eglMakeCurrent failed\n";
+      state->running = false;
+      return;
+    }
+    eglSwapInterval(state->egl_display, 1);
+    if (!render_init()) {
+      state->running = false;
+      return;
+    }
+    if (state->video_path && !mpv_init(state, state->video_path)) {
+      state->running = false;
+      return;
+    }
+  } else if (state->width != w || state->height != h) {
+    wl_egl_window_resize(state->egl_window, w, h, 0, 0);
   }
 
-  draw_image(static_cast<uint32_t *>(state->current->data), state->width,
-             state->height, state->image);
+  state->width = w;
+  state->height = h;
 
-  wl_surface_attach(state->surface, state->current->buffer, 0, 0);
-  wl_surface_damage_buffer(state->surface, 0, 0, state->width, state->height);
-  wl_surface_commit(state->surface);
+  if (state->mpv.render_ctx) {
+    draw_video_frame(state);
+  } else {
+    draw_image_frame(state);
+  }
 }
 
-static void layer_surface_handle_closed(
-    void *data, struct zwlr_layer_surface_v1 *layer_surface) {
+static void
+layer_surface_handle_closed(void *data,
+                            struct zwlr_layer_surface_v1 *layer_surface) {
   (void)layer_surface;
   struct our_state *state = static_cast<struct our_state *>(data);
   state->running = false;
@@ -136,6 +236,27 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
 };
 
 void wayland_cleanup(struct our_state *state) {
+  if (state->egl_display != EGL_NO_DISPLAY) {
+    if (state->egl_surface != EGL_NO_SURFACE &&
+        state->egl_context != EGL_NO_CONTEXT) {
+      eglMakeCurrent(state->egl_display, state->egl_surface, state->egl_surface,
+                     state->egl_context);
+      mpv_cleanup(&state->mpv);
+      render_cleanup();
+      eglMakeCurrent(state->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                     EGL_NO_CONTEXT);
+    }
+    if (state->egl_surface != EGL_NO_SURFACE) {
+      eglDestroySurface(state->egl_display, state->egl_surface);
+    }
+    if (state->egl_context != EGL_NO_CONTEXT) {
+      eglDestroyContext(state->egl_display, state->egl_context);
+    }
+    eglTerminate(state->egl_display);
+  }
+  if (state->egl_window) {
+    wl_egl_window_destroy(state->egl_window);
+  }
   if (state->layer_surface) {
     zwlr_layer_surface_v1_destroy(state->layer_surface);
   }
@@ -196,6 +317,11 @@ bool wayland_init(struct our_state *state) {
     return false;
   }
 
+  if (!init_egl(state)) {
+    wayland_cleanup(state);
+    return false;
+  }
+
   return true;
 }
 
@@ -222,6 +348,66 @@ void wayland_create_surface(struct our_state *state) {
 }
 
 void wayland_run(struct our_state *state) {
-  while (state->running && wl_display_dispatch(state->display) != -1) {
+  int wl_fd = wl_display_get_fd(state->display);
+
+  while (state->running) {
+    if (state->mpv.render_ctx && mpv_take_redraw_request(&state->mpv)) {
+      draw_video_frame(state);
+    }
+
+    while (wl_display_prepare_read(state->display) != 0) {
+      if (wl_display_dispatch_pending(state->display) < 0) {
+        state->running = false;
+        break;
+      }
+    }
+    if (!state->running) {
+      break;
+    }
+
+    if (wl_display_flush(state->display) < 0 && errno != EAGAIN) {
+      state->running = false;
+      break;
+    }
+
+    struct pollfd fds[2];
+    fds[0].fd = wl_fd;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = state->mpv.wake_fd; // -1 is ignored by poll()
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+
+    int ret = poll(fds, 2, -1);
+    if (ret < 0) {
+      wl_display_cancel_read(state->display);
+      if (errno == EINTR) {
+        continue;
+      }
+      state->running = false;
+      break;
+    }
+
+    if (fds[0].revents & POLLIN) {
+      if (wl_display_read_events(state->display) < 0) {
+        state->running = false;
+        break;
+      }
+    } else {
+      wl_display_cancel_read(state->display);
+      if (fds[0].revents & (POLLERR | POLLHUP)) {
+        state->running = false;
+        break;
+      }
+    }
+
+    if (fds[1].revents & POLLIN) {
+      mpv_drain_wakeup(&state->mpv);
+    }
+
+    if (wl_display_dispatch_pending(state->display) < 0) {
+      state->running = false;
+      break;
+    }
   }
 }

@@ -3,5 +3,6 @@
 #include "image.hpp"
 #include <cstdint>
 
-void draw_image(uint32_t *pixels, int screen_w, int screen_h,
-                const struct image &img);
+bool render_init();
+void render_draw(int screen_w, int screen_h, const struct image &img);
+void render_cleanup();

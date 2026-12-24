@@ -10,4 +10,5 @@ struct image {
 };
 
 bool load_png(const char *path, struct image *img);
+bool load_jpeg(const char *path, struct image *img);
 bool load_image(const char *path, struct image *img);
