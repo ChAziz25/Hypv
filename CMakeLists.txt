@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 4.4.4)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-project(mpvpaper-rebuild)
+project(hypv)
 
 set(CMAKE_CXX_STANDARD 17)
 
@@ -9,10 +9,13 @@ pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_EGL REQUIRED IMPORTED_TARGET wayland-egl)
 pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
+pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 
 find_package(OpenGL REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+find_package(Threads REQUIRED)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
@@ -53,11 +56,16 @@ add_custom_command(
   VERBATIM
 )
 
-add_executable(mpvpaper-rebuild
+add_executable(hypv
   src/main.cpp
   src/image.cpp
   src/render.cpp
+  src/config.cpp
+  src/media_state.cpp
   src/mpv.cpp
+  src/ipc_server.cpp
+  src/hyprland.cpp
+  src/pulse.cpp
   src/wayland.cpp
   external/glad/src/glad.c
   ${WLR_LAYER_SHELL_HEADER}
@@ -66,17 +74,24 @@ add_executable(mpvpaper-rebuild
   ${XDG_SHELL_CODE}
 )
 
-target_include_directories(mpvpaper-rebuild PRIVATE
+add_executable(hypv-ctl
+  src/client.cpp
+)
+
+target_include_directories(hypv PRIVATE
   external/glad/include
   ${GENERATED_DIR}
 )
 
-target_link_libraries(mpvpaper-rebuild
+target_link_libraries(hypv
   PkgConfig::WAYLAND_CLIENT
   PkgConfig::WAYLAND_EGL
   PkgConfig::EGL
   PkgConfig::MPV
+  PkgConfig::PULSE
+  PkgConfig::JSONC
   OpenGL::GL
   PNG::PNG
   JPEG::JPEG
+  Threads::Threads
 )
